@@ -1,0 +1,930 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MLS NEXT Academy — Gameday Operations</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+tailwind.config = {
+  theme: {
+    extend: {
+      colors: {
+        navy: '#1B2A4A',
+        navyLight: '#2C3E6B',
+        accent: '#4472C4',
+        fieldGreen: '#2D6A4F',
+        fieldGreenLight: '#40916C',
+      }
+    }
+  }
+}
+</script>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
+body { font-family: 'Inter', sans-serif; }
+.scrollbar-thin::-webkit-scrollbar { width: 6px; }
+.scrollbar-thin::-webkit-scrollbar-track { background: #f1f1f1; border-radius: 3px; }
+.scrollbar-thin::-webkit-scrollbar-thumb { background: #c1c1c1; border-radius: 3px; }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+.animate-fadeIn { animation: fadeIn 0.3s ease-out; }
+@keyframes pulse-dot { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+.pulse-dot { animation: pulse-dot 2s ease-in-out infinite; }
+@media print {
+  .no-print { display: none !important; }
+  .print-break { page-break-before: always; }
+}
+</style>
+</head>
+<body class="bg-gray-50">
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback, useMemo, useRef } = React;
+
+// ═══════════════════════════════════════════════════
+// CONSTANTS
+// ═══════════════════════════════════════════════════
+const AGE_GROUPS = ['U13','U14','U15','U16','U17','U19'];
+const ROLES = ['ED','DOC','Registrar','Ops Manager','Video Coordinator','Coach','ATC'];
+const VENUES = ['Primary Field (Rental A)','Backup Field (Rental B)','Tournament Venue','Away'];
+
+const EQUIPMENT_ITEMS = [
+  { id: 'benchPlayers', label: 'Bench Seating — 20 Players', category: 'Seating', critical: true },
+  { id: 'benchStaff', label: 'Bench Seating — 5 Staff', category: 'Seating', critical: true },
+  { id: 'spectatorBarrier', label: 'Spectator-to-Bench Barrier / Rope', category: 'Safety', critical: true },
+  { id: 'techAreaMarked', label: 'Technical Area Marked', category: 'Field', critical: false },
+  { id: 'cornerFlags', label: 'Corner Flags (4)', category: 'Field', critical: false },
+  { id: 'goalNets', label: 'Goal Nets Secured', category: 'Field', critical: true },
+  { id: 'scoreboard', label: 'Scoreboard / Flip Score', category: 'Field', critical: false },
+  { id: 'cameraSetup', label: 'Camera Mounted & Angle Verified', category: 'Video', critical: true },
+  { id: 'cameraPower', label: 'Power Source for Camera (Battery/Extension)', category: 'Video', critical: true },
+  { id: 'cameraAudio', label: 'Audio Capture Verified', category: 'Video', critical: true },
+  { id: 'wifiUpload', label: 'Wifi / Mobile Hotspot for Upload', category: 'Video', critical: false },
+  { id: 'trashPlan', label: 'Trash / Cleanup Plan', category: 'Logistics', critical: false },
+  { id: 'parkingCoord', label: 'Parking Coordination', category: 'Logistics', critical: false },
+  { id: 'weatherPlan', label: 'Weather Contingency Reviewed', category: 'Logistics', critical: false },
+];
+
+// ═══════════════════════════════════════════════════
+// UTILITY FUNCTIONS
+// ═══════════════════════════════════════════════════
+const genId = () => Math.random().toString(36).substr(2, 9);
+const today = () => new Date().toISOString().split('T')[0];
+const fmtDate = (d) => { if (!d) return '—'; const dt = new Date(d + 'T00:00:00'); return dt.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }); };
+const daysBetween = (a, b) => { const d1 = new Date(a); const d2 = new Date(b); return Math.ceil((d2 - d1) / 86400000); };
+const isUpcoming = (d) => d && daysBetween(today(), d) >= 0 && daysBetween(today(), d) <= 14;
+const isPast = (d) => d && daysBetween(today(), d) < 0;
+
+function calcMedicalStatus(match) {
+  const critical = ['atcConfirmed','eapOnFile','medKit','aedCharged'];
+  const soft = ['eapLocationVerified','iceColdWater'];
+  const critFail = critical.some(k => match[k] !== 'Yes');
+  const softFail = soft.some(k => match[k] !== 'Yes');
+  if (critFail) return 'FAIL';
+  if (softFail) return 'CONDITIONAL';
+  return 'PASS';
+}
+
+function calcInfraStatus(match) {
+  const critItems = EQUIPMENT_ITEMS.filter(e => e.critical);
+  const missing = critItems.filter(e => match.equipment?.[e.id] !== 'Yes');
+  if (missing.length > 2) return 'FAIL';
+  if (missing.length > 0) return 'INCOMPLETE';
+  return 'READY';
+}
+
+function calcVideoStatus(video) {
+  if (!video.recorded || video.recorded !== 'Yes') return 'NOT RECORDED';
+  if (!video.audioConfirmed || video.audioConfirmed !== 'Yes') return 'NO AUDIO';
+  if (!video.uploadDate) return 'NOT UPLOADED';
+  if (video.uploadedOnTime === 'No') return 'LATE';
+  return 'COMPLIANT';
+}
+
+function getStatusColor(status) {
+  const map = {
+    'PASS': 'bg-emerald-100 text-emerald-800 border-emerald-300',
+    'READY': 'bg-emerald-100 text-emerald-800 border-emerald-300',
+    'COMPLIANT': 'bg-emerald-100 text-emerald-800 border-emerald-300',
+    'CONDITIONAL': 'bg-amber-100 text-amber-800 border-amber-300',
+    'INCOMPLETE': 'bg-amber-100 text-amber-800 border-amber-300',
+    'LATE': 'bg-amber-100 text-amber-800 border-amber-300',
+    'FAIL': 'bg-red-100 text-red-800 border-red-300',
+    'NOT RECORDED': 'bg-red-100 text-red-800 border-red-300',
+    'NO AUDIO': 'bg-red-100 text-red-800 border-red-300',
+    'NOT UPLOADED': 'bg-red-100 text-red-800 border-red-300',
+  };
+  return map[status] || 'bg-gray-100 text-gray-600 border-gray-300';
+}
+
+function getStatusDot(status) {
+  if (['PASS','READY','COMPLIANT'].includes(status)) return 'bg-emerald-500';
+  if (['CONDITIONAL','INCOMPLETE','LATE'].includes(status)) return 'bg-amber-500';
+  return 'bg-red-500';
+}
+
+// ═══════════════════════════════════════════════════
+// INITIAL STATE FACTORY
+// ═══════════════════════════════════════════════════
+function createBlankMatch() {
+  const eq = {};
+  EQUIPMENT_ITEMS.forEach(e => eq[e.id] = '');
+  return {
+    id: genId(), matchDate: '', ageGroup: 'U15', opponent: '', venue: VENUES[0],
+    atcName: '', atcPhone: '', atcConfirmed: '', eapOnFile: '', eapLocationVerified: '',
+    matchBallsSz4: 0, matchBallsSz5: 0, ballCondition: '', medKit: '', iceColdWater: '',
+    aedCharged: '', equipment: eq, video: {
+      recorded: '', videoLink: '', audioConfirmed: '', uploadDate: '', uploadTime: '',
+      uploadedOnTime: '', uploadedBy: '', qcDone: '', qcNotes: '',
+    },
+    notes: '', assignedOps: '', assignedVideo: '',
+  };
+}
+
+function createInitialState() {
+  return {
+    currentRole: 'Ops Manager',
+    matches: [],
+    clubInfo: { clubName: '', seasonYear: '2025-26', atcVendor: '', atcVendorPhone: '', backupAtcName: '', backupAtcPhone: '' },
+    eapTemplates: [],
+    lastExported: null,
+  };
+}
+
+// ═══════════════════════════════════════════════════
+// STATUS BADGE COMPONENT
+// ═══════════════════════════════════════════════════
+function StatusBadge({ status }) {
+  return (
+    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${getStatusColor(status)}`}>
+      <span className={`w-1.5 h-1.5 rounded-full ${getStatusDot(status)} ${['FAIL','NOT RECORDED','NO AUDIO'].includes(status) ? 'pulse-dot' : ''}`}></span>
+      {status}
+    </span>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// HEADER
+// ═══════════════════════════════════════════════════
+function Header({ state, setState, onExport, onImport }) {
+  const fileRef = useRef(null);
+  const upcomingCount = state.matches.filter(m => isUpcoming(m.matchDate)).length;
+  const failCount = state.matches.filter(m => calcMedicalStatus(m) === 'FAIL' && isUpcoming(m.matchDate)).length;
+
+  return (
+    <header className="bg-navy text-white shadow-lg no-print">
+      <div className="max-w-7xl mx-auto px-4 py-4">
+        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-lg bg-fieldGreen flex items-center justify-center text-white font-bold text-lg">G</div>
+              <div>
+                <h1 className="text-xl font-bold tracking-tight">Gameday Operations</h1>
+                <p className="text-blue-200 text-xs font-medium">MLS NEXT Academy Division — {state.clubInfo.seasonYear}</p>
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 flex-wrap">
+            {failCount > 0 && (
+              <div className="flex items-center gap-1.5 bg-red-500/20 border border-red-400/40 rounded-lg px-3 py-1.5">
+                <span className="w-2 h-2 rounded-full bg-red-400 pulse-dot"></span>
+                <span className="text-red-200 text-xs font-semibold">{failCount} match{failCount > 1 ? 'es' : ''} failing audit</span>
+              </div>
+            )}
+            <div className="flex items-center gap-1.5 bg-white/10 rounded-lg px-3 py-1.5">
+              <span className="text-blue-200 text-xs">{upcomingCount} upcoming</span>
+            </div>
+            <select value={state.currentRole} onChange={e => setState(s => ({...s, currentRole: e.target.value}))}
+              className="bg-navyLight text-white text-sm rounded-lg px-3 py-1.5 border border-white/20 focus:ring-2 focus:ring-accent">
+              {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
+            </select>
+            <button onClick={onExport} className="bg-accent hover:bg-blue-600 text-white text-sm rounded-lg px-3 py-1.5 font-medium transition-colors">Export</button>
+            <button onClick={() => fileRef.current?.click()} className="bg-white/10 hover:bg-white/20 text-white text-sm rounded-lg px-3 py-1.5 font-medium transition-colors">Import</button>
+            <input ref={fileRef} type="file" accept=".json" className="hidden" onChange={onImport} />
+          </div>
+        </div>
+      </div>
+    </header>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// DASHBOARD SUMMARY
+// ═══════════════════════════════════════════════════
+function DashboardSummary({ matches }) {
+  const upcoming = matches.filter(m => isUpcoming(m.matchDate));
+  const medPass = upcoming.filter(m => calcMedicalStatus(m) === 'PASS').length;
+  const medCond = upcoming.filter(m => calcMedicalStatus(m) === 'CONDITIONAL').length;
+  const medFail = upcoming.filter(m => calcMedicalStatus(m) === 'FAIL').length;
+  const infraReady = upcoming.filter(m => calcInfraStatus(m) === 'READY').length;
+  const infraInc = upcoming.filter(m => calcInfraStatus(m) !== 'READY').length;
+  const recent = matches.filter(m => isPast(m.matchDate));
+  const vidComp = recent.filter(m => calcVideoStatus(m.video) === 'COMPLIANT').length;
+  const vidIssue = recent.filter(m => calcVideoStatus(m.video) !== 'COMPLIANT' && calcVideoStatus(m.video) !== 'NOT RECORDED').length;
+  const total = upcoming.length || 1;
+
+  const cards = [
+    { label: 'Medical Audit', pass: medPass, warn: medCond, fail: medFail, total, icon: '🏥' },
+    { label: 'Infrastructure', pass: infraReady, warn: 0, fail: infraInc, total, icon: '🏟️' },
+    { label: 'Video Compliance', pass: vidComp, warn: vidIssue, fail: recent.length - vidComp - vidIssue, total: recent.length || 1, icon: '📹' },
+  ];
+
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6 animate-fadeIn">
+      {cards.map(c => {
+        const pct = Math.round((c.pass / c.total) * 100);
+        const color = pct === 100 ? 'from-emerald-500 to-emerald-600' : pct >= 60 ? 'from-amber-500 to-amber-600' : 'from-red-500 to-red-600';
+        return (
+          <div key={c.label} className="bg-white rounded-xl shadow-sm border border-gray-200 p-5 hover:shadow-md transition-shadow">
+            <div className="flex items-center justify-between mb-3">
+              <span className="text-sm font-semibold text-gray-700">{c.label}</span>
+              <span className="text-2xl">{c.icon}</span>
+            </div>
+            <div className="flex items-end gap-2 mb-3">
+              <span className="text-3xl font-bold text-gray-900">{pct}%</span>
+              <span className="text-xs text-gray-500 pb-1">compliant</span>
+            </div>
+            <div className="w-full bg-gray-200 rounded-full h-2 mb-2">
+              <div className={`h-2 rounded-full bg-gradient-to-r ${color} transition-all duration-500`} style={{ width: `${pct}%` }}></div>
+            </div>
+            <div className="flex gap-3 text-xs">
+              <span className="text-emerald-600 font-medium">{c.pass} pass</span>
+              {c.warn > 0 && <span className="text-amber-600 font-medium">{c.warn} warn</span>}
+              {c.fail > 0 && <span className="text-red-600 font-medium">{c.fail} fail</span>}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// MATCH LIST (left rail)
+// ═══════════════════════════════════════════════════
+function MatchList({ matches, selectedId, onSelect, onAdd }) {
+  const sorted = [...matches].sort((a, b) => (a.matchDate || '').localeCompare(b.matchDate || ''));
+  const upcoming = sorted.filter(m => !isPast(m.matchDate) || !m.matchDate);
+  const past = sorted.filter(m => isPast(m.matchDate));
+
+  const MatchCard = ({ m }) => {
+    const medSt = calcMedicalStatus(m);
+    const sel = m.id === selectedId;
+    return (
+      <button onClick={() => onSelect(m.id)}
+        className={`w-full text-left p-3 rounded-lg border transition-all ${sel ? 'bg-accent/10 border-accent shadow-sm' : 'bg-white border-gray-200 hover:border-gray-300 hover:shadow-sm'}`}>
+        <div className="flex items-center justify-between mb-1">
+          <span className="text-xs font-semibold text-gray-500">{m.ageGroup}</span>
+          <StatusBadge status={medSt} />
+        </div>
+        <div className="font-semibold text-sm text-gray-900 truncate">{m.opponent || 'TBD Opponent'}</div>
+        <div className="text-xs text-gray-500 mt-0.5">{fmtDate(m.matchDate)} · {m.venue?.split('(')[0]?.trim() || 'No venue'}</div>
+      </button>
+    );
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      <div className="flex items-center justify-between mb-3">
+        <h2 className="text-sm font-bold text-gray-700 uppercase tracking-wider">Matches</h2>
+        <button onClick={onAdd} className="bg-accent hover:bg-blue-600 text-white text-xs font-semibold rounded-lg px-3 py-1.5 transition-colors">+ Add Match</button>
+      </div>
+      <div className="flex-1 overflow-y-auto scrollbar-thin space-y-2">
+        {upcoming.length > 0 && (
+          <>
+            <div className="text-xs font-semibold text-gray-400 uppercase tracking-wider px-1 pt-1">Upcoming</div>
+            {upcoming.map(m => <MatchCard key={m.id} m={m} />)}
+          </>
+        )}
+        {past.length > 0 && (
+          <>
+            <div className="text-xs font-semibold text-gray-400 uppercase tracking-wider px-1 pt-3">Past</div>
+            {past.map(m => <MatchCard key={m.id} m={m} />)}
+          </>
+        )}
+        {matches.length === 0 && (
+          <div className="text-center py-12 text-gray-400 text-sm">No matches yet. Click "+ Add Match" to begin.</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// FORM COMPONENTS
+// ═══════════════════════════════════════════════════
+function Field({ label, children, required, className = '' }) {
+  return (
+    <div className={className}>
+      <label className="block text-xs font-semibold text-gray-600 mb-1">{label}{required && <span className="text-red-500 ml-0.5">*</span>}</label>
+      {children}
+    </div>
+  );
+}
+
+function Input({ value, onChange, type = 'text', placeholder = '', className = '' }) {
+  return <input type={type} value={value || ''} onChange={e => onChange(e.target.value)} placeholder={placeholder}
+    className={`w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-accent focus:border-accent transition-colors ${className}`} />;
+}
+
+function Select({ value, onChange, options, placeholder = 'Select...' }) {
+  return (
+    <select value={value || ''} onChange={e => onChange(e.target.value)}
+      className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-accent focus:border-accent bg-white transition-colors">
+      <option value="">{placeholder}</option>
+      {options.map(o => <option key={o} value={o}>{o}</option>)}
+    </select>
+  );
+}
+
+function YesNo({ value, onChange, labels = ['Yes','No'] }) {
+  return (
+    <div className="flex gap-1">
+      {labels.map(l => (
+        <button key={l} onClick={() => onChange(l)}
+          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${value === l
+            ? (l === 'Yes' ? 'bg-emerald-500 text-white shadow-sm' : 'bg-red-500 text-white shadow-sm')
+            : 'bg-gray-100 text-gray-500 hover:bg-gray-200'}`}>{l}</button>
+      ))}
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// SECTION WRAPPER
+// ═══════════════════════════════════════════════════
+function Section({ title, icon, status, children, defaultOpen = true }) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className="bg-white rounded-xl shadow-sm border border-gray-200 mb-4 overflow-hidden animate-fadeIn">
+      <button onClick={() => setOpen(!open)}
+        className="w-full flex items-center justify-between px-5 py-4 hover:bg-gray-50 transition-colors">
+        <div className="flex items-center gap-3">
+          <span className="text-xl">{icon}</span>
+          <span className="font-bold text-gray-900 text-sm">{title}</span>
+        </div>
+        <div className="flex items-center gap-3">
+          {status && <StatusBadge status={status} />}
+          <svg className={`w-4 h-4 text-gray-400 transition-transform ${open ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" /></svg>
+        </div>
+      </button>
+      {open && <div className="px-5 pb-5 border-t border-gray-100 pt-4">{children}</div>}
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// MATCH DETAIL — MEDICAL AUDIT
+// ═══════════════════════════════════════════════════
+function MedicalAudit({ match, onUpdate }) {
+  const u = (field, val) => onUpdate({ ...match, [field]: val });
+  const status = calcMedicalStatus(match);
+
+  return (
+    <Section title="Pre-Game Medical & Safety Audit" icon="🏥" status={status}>
+      {status === 'FAIL' && (
+        <div className="bg-red-50 border border-red-200 rounded-lg p-3 mb-4 text-sm text-red-800 font-medium">
+          DO NOT PROCEED — Critical safety items are incomplete. Resolve all red items before kickoff.
+        </div>
+      )}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 mb-4">
+        <Field label="ATC / Medical Provider Name" required>
+          <Input value={match.atcName} onChange={v => u('atcName', v)} placeholder="Dr. Jane Smith, ATC" />
+        </Field>
+        <Field label="ATC Phone" required>
+          <Input value={match.atcPhone} onChange={v => u('atcPhone', v)} placeholder="(555) 123-4567" />
+        </Field>
+        <Field label="ATC Confirmed for Match?" required>
+          <YesNo value={match.atcConfirmed} onChange={v => u('atcConfirmed', v)} />
+        </Field>
+      </div>
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+        <Field label="EAP on File?" required><YesNo value={match.eapOnFile} onChange={v => u('eapOnFile', v)} /></Field>
+        <Field label="EAP Location Verified?"><YesNo value={match.eapLocationVerified} onChange={v => u('eapLocationVerified', v)} /></Field>
+        <Field label="Medical Kit Present?" required><YesNo value={match.medKit} onChange={v => u('medKit', v)} /></Field>
+        <Field label="Ice / Cold Water?"><YesNo value={match.iceColdWater} onChange={v => u('iceColdWater', v)} /></Field>
+        <Field label="AED Charged?" required><YesNo value={match.aedCharged} onChange={v => u('aedCharged', v)} /></Field>
+        <Field label="Ball Condition OK?"><YesNo value={match.ballCondition} onChange={v => u('ballCondition', v)} /></Field>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+        <Field label="Match Balls — Size 4 (U13)">
+          <Input type="number" value={match.matchBallsSz4} onChange={v => u('matchBallsSz4', parseInt(v) || 0)} />
+        </Field>
+        <Field label="Match Balls — Size 5 (U14–U19)">
+          <Input type="number" value={match.matchBallsSz5} onChange={v => u('matchBallsSz5', parseInt(v) || 0)} />
+        </Field>
+      </div>
+    </Section>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// MATCH DETAIL — INFRASTRUCTURE CHECKLIST
+// ═══════════════════════════════════════════════════
+function InfrastructureChecklist({ match, onUpdate }) {
+  const status = calcInfraStatus(match);
+  const eq = match.equipment || {};
+  const setEq = (id, val) => onUpdate({ ...match, equipment: { ...eq, [id]: val } });
+  const categories = [...new Set(EQUIPMENT_ITEMS.map(e => e.category))];
+
+  return (
+    <Section title="Rental Site Infrastructure — Bring List" icon="🏟️" status={status}>
+      <p className="text-xs text-gray-500 mb-4 italic">You are responsible for transporting all infrastructure to the rental field. Check each item as loaded/verified on-site.</p>
+      {categories.map(cat => (
+        <div key={cat} className="mb-4">
+          <div className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 border-b border-gray-100 pb-1">{cat}</div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {EQUIPMENT_ITEMS.filter(e => e.category === cat).map(item => (
+              <div key={item.id} className={`flex items-center justify-between p-2.5 rounded-lg border transition-all ${eq[item.id] === 'Yes' ? 'bg-emerald-50 border-emerald-200' : eq[item.id] === 'No' ? 'bg-red-50 border-red-200' : 'bg-gray-50 border-gray-200'}`}>
+                <div className="flex items-center gap-2">
+                  {item.critical && <span className="w-1.5 h-1.5 rounded-full bg-red-400" title="Critical item"></span>}
+                  <span className="text-sm text-gray-800">{item.label}</span>
+                </div>
+                <YesNo value={eq[item.id]} onChange={v => setEq(item.id, v)} />
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </Section>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// MATCH DETAIL — VIDEO COMPLIANCE
+// ═══════════════════════════════════════════════════
+function VideoCompliance({ match, onUpdate }) {
+  const v = match.video || {};
+  const status = calcVideoStatus(v);
+  const setV = (field, val) => onUpdate({ ...match, video: { ...v, [field]: val } });
+
+  return (
+    <Section title="Video Upload Compliance — Tue 12:00 PM Deadline" icon="📹" status={status}>
+      <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 mb-4 text-xs text-blue-800">
+        League mandate: Full match video with audible audio must be uploaded by <strong>Tuesday 12:00 PM</strong> following the match weekend. Non-compliance may result in sanctions.
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 mb-4">
+        <Field label="Video Recorded?" required><YesNo value={v.recorded} onChange={val => setV('recorded', val)} /></Field>
+        <Field label="Audio Capture Confirmed?" required><YesNo value={v.audioConfirmed} onChange={val => setV('audioConfirmed', val)} /></Field>
+        <Field label="QC Check Done?"><YesNo value={v.qcDone} onChange={val => setV('qcDone', val)} /></Field>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 mb-4">
+        <Field label="Video Link (URL)">
+          <Input value={v.videoLink} onChange={val => setV('videoLink', val)} placeholder="https://..." />
+        </Field>
+        <Field label="Upload Date">
+          <Input type="date" value={v.uploadDate} onChange={val => setV('uploadDate', val)} />
+        </Field>
+        <Field label="Upload Time">
+          <Input type="time" value={v.uploadTime} onChange={val => setV('uploadTime', val)} />
+        </Field>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <Field label="Uploaded On Time (Before Tue 12pm)?"><YesNo value={v.uploadedOnTime} onChange={val => setV('uploadedOnTime', val)} /></Field>
+        <Field label="Uploaded By">
+          <Input value={v.uploadedBy} onChange={val => setV('uploadedBy', val)} placeholder="Staff name" />
+        </Field>
+      </div>
+      <Field label="QC Notes" className="mt-4">
+        <textarea value={v.qcNotes || ''} onChange={e => setV('qcNotes', e.target.value)} rows={2} placeholder="Any quality issues, angle problems, audio gaps..."
+          className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-accent" />
+      </Field>
+    </Section>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// MATCH DETAIL — MAIN VIEW
+// ═══════════════════════════════════════════════════
+function MatchDetail({ match, onUpdate, onDelete }) {
+  if (!match) return (
+    <div className="flex items-center justify-center h-full text-gray-400 text-sm">
+      <div className="text-center">
+        <div className="text-4xl mb-3">📋</div>
+        <div>Select a match or add a new one to begin.</div>
+      </div>
+    </div>
+  );
+
+  const u = (field, val) => onUpdate({ ...match, [field]: val });
+
+  return (
+    <div className="overflow-y-auto h-full scrollbar-thin pb-8">
+      {/* Match Header */}
+      <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-5 mb-4 animate-fadeIn">
+        <div className="flex items-center justify-between mb-4">
+          <h2 className="text-lg font-bold text-gray-900">{match.opponent || 'New Match'}</h2>
+          <button onClick={() => onDelete(match.id)} className="text-xs text-red-500 hover:text-red-700 font-medium">Remove Match</button>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+          <Field label="Match Date" required><Input type="date" value={match.matchDate} onChange={v => u('matchDate', v)} /></Field>
+          <Field label="Age Group" required><Select value={match.ageGroup} onChange={v => u('ageGroup', v)} options={AGE_GROUPS} /></Field>
+          <Field label="Opponent" required><Input value={match.opponent} onChange={v => u('opponent', v)} placeholder="e.g. FC Dallas Academy" /></Field>
+          <Field label="Venue (Rental Site)" required><Select value={match.venue} onChange={v => u('venue', v)} options={VENUES} /></Field>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+          <Field label="Assigned Ops Manager"><Input value={match.assignedOps} onChange={v => u('assignedOps', v)} placeholder="Staff name" /></Field>
+          <Field label="Assigned Video Coordinator"><Input value={match.assignedVideo} onChange={v => u('assignedVideo', v)} placeholder="Staff name" /></Field>
+        </div>
+      </div>
+
+      {/* Three audit sections */}
+      <MedicalAudit match={match} onUpdate={onUpdate} />
+      <InfrastructureChecklist match={match} onUpdate={onUpdate} />
+      <VideoCompliance match={match} onUpdate={onUpdate} />
+
+      {/* Notes */}
+      <Section title="Match Notes" icon="📝" defaultOpen={false}>
+        <textarea value={match.notes || ''} onChange={e => u('notes', e.target.value)} rows={4} placeholder="Any additional notes, incidents, weather conditions, lessons learned..."
+          className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-accent" />
+      </Section>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// COMMUNICATION LOOP — REPORT GENERATOR
+// ═══════════════════════════════════════════════════
+function ReportGenerator({ state, onClose }) {
+  const [targetRole, setTargetRole] = useState('All');
+  const [copied, setCopied] = useState(false);
+
+  const generateReport = useCallback(() => {
+    const upcoming = state.matches.filter(m => isUpcoming(m.matchDate) || !m.matchDate);
+    const past = state.matches.filter(m => isPast(m.matchDate));
+    const lines = [];
+    const dt = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+
+    lines.push('═══════════════════════════════════════════════════');
+    lines.push('MLS NEXT ACADEMY — GAMEDAY OPERATIONS REPORT');
+    lines.push(`Generated: ${dt}`);
+    lines.push(`Season: ${state.clubInfo.seasonYear}`);
+    if (targetRole !== 'All') lines.push(`Filtered for: ${targetRole}`);
+    lines.push('═══════════════════════════════════════════════════');
+    lines.push('');
+
+    // Summary counts
+    const medFail = upcoming.filter(m => calcMedicalStatus(m) === 'FAIL');
+    const medCond = upcoming.filter(m => calcMedicalStatus(m) === 'CONDITIONAL');
+    const infraFail = upcoming.filter(m => calcInfraStatus(m) !== 'READY');
+    const vidIssues = past.filter(m => {
+      const vs = calcVideoStatus(m.video);
+      return vs !== 'COMPLIANT' && vs !== 'NOT RECORDED';
+    });
+
+    const totalIssues = medFail.length + medCond.length + infraFail.length + vidIssues.length;
+
+    lines.push('SUMMARY');
+    lines.push('-------');
+    if (totalIssues === 0) {
+      lines.push('All gameday operations are compliant. No outstanding items.');
+    } else {
+      lines.push(`You have ${totalIssues} outstanding item(s) requiring action.`);
+      if (medFail.length) lines.push(`  - ${medFail.length} match(es) FAILING medical audit (cannot proceed)`);
+      if (medCond.length) lines.push(`  - ${medCond.length} match(es) with CONDITIONAL pass (soft items missing)`);
+      if (infraFail.length) lines.push(`  - ${infraFail.length} match(es) with incomplete infrastructure`);
+      if (vidIssues.length) lines.push(`  - ${vidIssues.length} past match(es) with video compliance issues`);
+    }
+    lines.push('');
+
+    // Medical issues
+    if ((targetRole === 'All' || targetRole === 'Ops Manager' || targetRole === 'ATC') && (medFail.length + medCond.length > 0)) {
+      lines.push('ACTION ITEMS — MEDICAL & SAFETY AUDIT');
+      lines.push('--------------------------------------');
+      [...medFail, ...medCond].forEach((m, i) => {
+        const st = calcMedicalStatus(m);
+        lines.push(`${i + 1}. [${st}] ${m.ageGroup} vs ${m.opponent || 'TBD'} — ${fmtDate(m.matchDate)}`);
+        if (m.atcConfirmed !== 'Yes') lines.push('   - ATC NOT CONFIRMED — secure medical provider immediately');
+        if (m.eapOnFile !== 'Yes') lines.push('   - EAP not on file — create and upload for this venue');
+        if (m.eapLocationVerified !== 'Yes') lines.push('   - EAP location not verified at venue');
+        if (m.medKit !== 'Yes') lines.push('   - Medical kit not confirmed');
+        if (m.aedCharged !== 'Yes') lines.push('   - AED not confirmed charged');
+        if (m.iceColdWater !== 'Yes') lines.push('   - Ice / cold water not staged');
+        lines.push('');
+      });
+    }
+
+    // Infrastructure issues
+    if ((targetRole === 'All' || targetRole === 'Ops Manager') && infraFail.length > 0) {
+      lines.push('ACTION ITEMS — INFRASTRUCTURE (Rental Site)');
+      lines.push('--------------------------------------------');
+      infraFail.forEach((m, i) => {
+        lines.push(`${i + 1}. ${m.ageGroup} vs ${m.opponent || 'TBD'} — ${fmtDate(m.matchDate)} at ${m.venue}`);
+        const eq = m.equipment || {};
+        EQUIPMENT_ITEMS.filter(e => e.critical && eq[e.id] !== 'Yes').forEach(e => {
+          lines.push(`   - MISSING: ${e.label}`);
+        });
+        lines.push('');
+      });
+    }
+
+    // Video issues
+    if ((targetRole === 'All' || targetRole === 'Video Coordinator') && vidIssues.length > 0) {
+      lines.push('ACTION ITEMS — VIDEO UPLOAD COMPLIANCE');
+      lines.push('--------------------------------------');
+      vidIssues.forEach((m, i) => {
+        const vs = calcVideoStatus(m.video);
+        lines.push(`${i + 1}. [${vs}] ${m.ageGroup} vs ${m.opponent || 'TBD'} — ${fmtDate(m.matchDate)}`);
+        if (m.video?.recorded !== 'Yes') lines.push('   - Video was not recorded');
+        if (m.video?.audioConfirmed !== 'Yes') lines.push('   - Audio not confirmed — league requires audible audio');
+        if (!m.video?.uploadDate) lines.push('   - Video not uploaded — deadline was Tuesday 12:00 PM');
+        if (m.video?.uploadedOnTime === 'No') lines.push('   - Video uploaded LATE (after Tuesday 12:00 PM deadline)');
+        lines.push('');
+      });
+    }
+
+    // Next steps
+    lines.push('NEXT STEPS');
+    lines.push('----------');
+    if (medFail.length) lines.push('1. URGENT: Resolve all FAIL items before match day — game cannot proceed without ATC, EAP, AED.');
+    if (infraFail.length) lines.push('2. Load equipment trailer with all missing infrastructure items.');
+    if (vidIssues.length) lines.push('3. Upload outstanding videos immediately — further delays may result in league sanctions.');
+    lines.push('4. Update this tracker as items are completed.');
+    lines.push('5. Reply to confirm receipt and planned resolution.');
+    lines.push('');
+    lines.push('— MLS NEXT Academy Gameday Operations Tracker');
+
+    return lines.join('\n');
+  }, [state, targetRole]);
+
+  const report = generateReport();
+
+  const copyToClipboard = () => {
+    navigator.clipboard.writeText(report).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    });
+  };
+
+  const downloadTxt = () => {
+    const blob = new Blob([report], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `gameday-report-${today()}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 animate-fadeIn">
+      <div className="bg-white rounded-2xl shadow-2xl max-w-3xl w-full max-h-[90vh] flex flex-col">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200">
+          <div>
+            <h2 className="text-lg font-bold text-gray-900">Outstanding Items Report</h2>
+            <p className="text-xs text-gray-500">Generate a report to send to staff via email or Slack</p>
+          </div>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-xl">&times;</button>
+        </div>
+        <div className="px-6 py-3 border-b border-gray-100 flex items-center gap-3">
+          <span className="text-xs font-semibold text-gray-600">Filter by role:</span>
+          {['All', 'Ops Manager', 'Video Coordinator', 'ATC', 'Coach'].map(r => (
+            <button key={r} onClick={() => setTargetRole(r)}
+              className={`px-3 py-1 rounded-full text-xs font-medium transition-all ${targetRole === r ? 'bg-accent text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>{r}</button>
+          ))}
+        </div>
+        <div className="flex-1 overflow-y-auto px-6 py-4">
+          <pre className="bg-gray-50 border border-gray-200 rounded-lg p-4 text-xs text-gray-800 whitespace-pre-wrap font-mono leading-relaxed">{report}</pre>
+        </div>
+        <div className="flex items-center justify-between px-6 py-4 border-t border-gray-200 bg-gray-50 rounded-b-2xl">
+          <div className="text-xs text-gray-500">Copy this report and paste into Gmail, Slack, or Teams</div>
+          <div className="flex gap-2">
+            <button onClick={downloadTxt} className="bg-gray-200 hover:bg-gray-300 text-gray-700 text-sm font-medium rounded-lg px-4 py-2 transition-colors">Download .txt</button>
+            <button onClick={copyToClipboard}
+              className={`text-white text-sm font-medium rounded-lg px-4 py-2 transition-all ${copied ? 'bg-emerald-500' : 'bg-accent hover:bg-blue-600'}`}>
+              {copied ? 'Copied!' : 'Copy to Clipboard'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// CLUB SETTINGS PANEL
+// ═══════════════════════════════════════════════════
+function ClubSettings({ state, setState, onClose }) {
+  const c = state.clubInfo;
+  const u = (field, val) => setState(s => ({ ...s, clubInfo: { ...s.clubInfo, [field]: val } }));
+
+  return (
+    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 animate-fadeIn">
+      <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200">
+          <h2 className="text-lg font-bold text-gray-900">Club & ATC Settings</h2>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-xl">&times;</button>
+        </div>
+        <div className="px-6 py-5 space-y-4">
+          <Field label="Club Name"><Input value={c.clubName} onChange={v => u('clubName', v)} placeholder="Academy FC" /></Field>
+          <Field label="Season Year"><Input value={c.seasonYear} onChange={v => u('seasonYear', v)} placeholder="2025-26" /></Field>
+          <div className="border-t border-gray-200 pt-4">
+            <div className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3">Primary ATC Vendor</div>
+            <div className="grid grid-cols-2 gap-4">
+              <Field label="ATC Vendor / Name"><Input value={c.atcVendor} onChange={v => u('atcVendor', v)} /></Field>
+              <Field label="ATC Vendor Phone"><Input value={c.atcVendorPhone} onChange={v => u('atcVendorPhone', v)} /></Field>
+            </div>
+          </div>
+          <div className="border-t border-gray-200 pt-4">
+            <div className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3">Backup ATC</div>
+            <div className="grid grid-cols-2 gap-4">
+              <Field label="Backup ATC Name"><Input value={c.backupAtcName} onChange={v => u('backupAtcName', v)} /></Field>
+              <Field label="Backup ATC Phone"><Input value={c.backupAtcPhone} onChange={v => u('backupAtcPhone', v)} /></Field>
+            </div>
+          </div>
+        </div>
+        <div className="flex justify-end px-6 py-4 border-t border-gray-200 bg-gray-50 rounded-b-2xl">
+          <button onClick={onClose} className="bg-accent hover:bg-blue-600 text-white text-sm font-medium rounded-lg px-5 py-2 transition-colors">Done</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════
+// MAIN APP
+// ═══════════════════════════════════════════════════
+function App() {
+  const [state, setState] = useState(createInitialState);
+  const [selectedMatchId, setSelectedMatchId] = useState(null);
+  const [showReport, setShowReport] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [view, setView] = useState('dashboard'); // dashboard | detail
+
+  const selectedMatch = state.matches.find(m => m.id === selectedMatchId) || null;
+
+  const addMatch = () => {
+    const m = createBlankMatch();
+    setState(s => ({ ...s, matches: [...s.matches, m] }));
+    setSelectedMatchId(m.id);
+    setView('detail');
+  };
+
+  const updateMatch = (updated) => {
+    setState(s => ({ ...s, matches: s.matches.map(m => m.id === updated.id ? updated : m) }));
+  };
+
+  const deleteMatch = (id) => {
+    setState(s => ({ ...s, matches: s.matches.filter(m => m.id !== id) }));
+    setSelectedMatchId(null);
+    if (state.matches.length <= 1) setView('dashboard');
+  };
+
+  const exportState = () => {
+    const data = { ...state, lastExported: new Date().toISOString() };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `gameday-ops-${today()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setState(s => ({ ...s, lastExported: data.lastExported }));
+  };
+
+  const importState = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      try {
+        const data = JSON.parse(evt.target.result);
+        setState(data);
+        if (data.matches?.length > 0) setSelectedMatchId(data.matches[0].id);
+      } catch (err) {
+        alert('Invalid JSON file. Please select a valid Gameday Operations export.');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50 flex flex-col">
+      <Header state={state} setState={setState} onExport={exportState} onImport={importState} />
+
+      {/* Sub-nav */}
+      <div className="bg-white border-b border-gray-200 no-print">
+        <div className="max-w-7xl mx-auto px-4 flex items-center justify-between py-2">
+          <div className="flex gap-1">
+            <button onClick={() => setView('dashboard')}
+              className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${view === 'dashboard' ? 'bg-navy text-white' : 'text-gray-600 hover:bg-gray-100'}`}>
+              Dashboard
+            </button>
+            <button onClick={() => setView('detail')}
+              className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${view === 'detail' ? 'bg-navy text-white' : 'text-gray-600 hover:bg-gray-100'}`}>
+              Match Detail
+            </button>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={() => setShowReport(true)} className="bg-fieldGreen hover:bg-fieldGreenLight text-white text-sm font-semibold rounded-lg px-4 py-2 transition-colors flex items-center gap-2">
+              <span>📨</span> Generate Report
+            </button>
+            <button onClick={() => setShowSettings(true)} className="bg-gray-100 hover:bg-gray-200 text-gray-700 text-sm font-medium rounded-lg px-3 py-2 transition-colors">
+              ⚙️ Settings
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Content */}
+      <div className="flex-1 max-w-7xl mx-auto w-full px-4 py-6">
+        {view === 'dashboard' && (
+          <div className="animate-fadeIn">
+            <DashboardSummary matches={state.matches} />
+
+            {/* Upcoming matches table */}
+            <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+              <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
+                <h3 className="font-bold text-gray-900 text-sm">All Matches — Audit Status Overview</h3>
+                <button onClick={addMatch} className="bg-accent hover:bg-blue-600 text-white text-xs font-semibold rounded-lg px-3 py-1.5 transition-colors">+ Add Match</button>
+              </div>
+              {state.matches.length === 0 ? (
+                <div className="text-center py-16 text-gray-400">
+                  <div className="text-4xl mb-3">📋</div>
+                  <div className="text-sm mb-4">No matches scheduled yet.</div>
+                  <button onClick={addMatch} className="bg-accent hover:bg-blue-600 text-white text-sm font-semibold rounded-lg px-5 py-2.5 transition-colors">Add Your First Match</button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="bg-gray-50 border-b border-gray-200">
+                        <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase">Date</th>
+                        <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase">AG</th>
+                        <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase">Opponent</th>
+                        <th className="text-left px-4 py-3 text-xs font-semibold text-gray-500 uppercase">Venue</th>
+                        <th className="text-center px-4 py-3 text-xs font-semibold text-gray-500 uppercase">Medical</th>
+                        <th className="text-center px-4 py-3 text-xs font-semibold text-gray-500 uppercase">Infra</th>
+                        <th className="text-center px-4 py-3 text-xs font-semibold text-gray-500 uppercase">Video</th>
+                        <th className="text-center px-4 py-3 text-xs font-semibold text-gray-500 uppercase">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[...state.matches].sort((a, b) => (a.matchDate || '').localeCompare(b.matchDate || '')).map((m, i) => (
+                        <tr key={m.id} className={`border-b border-gray-100 hover:bg-gray-50 transition-colors ${i % 2 === 0 ? 'bg-white' : 'bg-gray-50/50'}`}>
+                          <td className="px-4 py-3 font-medium text-gray-900">{fmtDate(m.matchDate)}</td>
+                          <td className="px-4 py-3 text-gray-600">{m.ageGroup}</td>
+                          <td className="px-4 py-3 text-gray-900 font-medium">{m.opponent || '—'}</td>
+                          <td className="px-4 py-3 text-gray-600 text-xs">{m.venue?.split('(')[0]?.trim() || '—'}</td>
+                          <td className="px-4 py-3 text-center"><StatusBadge status={calcMedicalStatus(m)} /></td>
+                          <td className="px-4 py-3 text-center"><StatusBadge status={calcInfraStatus(m)} /></td>
+                          <td className="px-4 py-3 text-center"><StatusBadge status={calcVideoStatus(m.video)} /></td>
+                          <td className="px-4 py-3 text-center">
+                            <button onClick={() => { setSelectedMatchId(m.id); setView('detail'); }}
+                              className="text-accent hover:text-blue-700 text-xs font-semibold">Edit →</button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {view === 'detail' && (
+          <div className="flex gap-5 h-[calc(100vh-180px)] animate-fadeIn">
+            {/* Left Rail — Match List */}
+            <div className="w-72 flex-shrink-0 hidden lg:block">
+              <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 h-full">
+                <MatchList matches={state.matches} selectedId={selectedMatchId} onSelect={(id) => setSelectedMatchId(id)} onAdd={addMatch} />
+              </div>
+            </div>
+            {/* Main Detail */}
+            <div className="flex-1 min-w-0">
+              {/* Mobile match selector */}
+              <div className="lg:hidden mb-4 flex gap-2">
+                <select value={selectedMatchId || ''} onChange={e => setSelectedMatchId(e.target.value)}
+                  className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm bg-white">
+                  <option value="">Select a match...</option>
+                  {state.matches.map(m => <option key={m.id} value={m.id}>{m.ageGroup} vs {m.opponent || 'TBD'} — {fmtDate(m.matchDate)}</option>)}
+                </select>
+                <button onClick={addMatch} className="bg-accent text-white text-sm font-semibold rounded-lg px-3 py-2">+ New</button>
+              </div>
+              <MatchDetail match={selectedMatch} onUpdate={updateMatch} onDelete={deleteMatch} />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Footer */}
+      <footer className="bg-navy text-blue-200 text-center py-3 text-xs no-print">
+        MLS NEXT Academy Division — Gameday Operations Module · {state.lastExported ? `Last exported: ${new Date(state.lastExported).toLocaleString()}` : 'Not yet exported — remember to save your data'}
+      </footer>
+
+      {/* Modals */}
+      {showReport && <ReportGenerator state={state} onClose={() => setShowReport(false)} />}
+      {showSettings && <ClubSettings state={state} setState={setState} onClose={() => setShowSettings(false)} />}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
